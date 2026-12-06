@@ -3,10 +3,32 @@
   "asof": "2026-12-04",
   "rs_url": "https://dalinaum.github.io/rs/rs/2026/12/04/kospi-rs.html",
   "listing_date": "2026-12-06",
-  "generated": "2026-12-06 17:03",
+  "generated": "2026-12-06 17:15",
   "universe": 200,
   "evaluated": 200,
-  "missing": []
+  "missing": [],
+  "params": {
+   "high_within": 0.1,
+   "window_52w": 252,
+   "sma_days": 20,
+   "rs_min": 80,
+   "tp": 0.1,
+   "sl": 0.05,
+   "hold": 20,
+   "fee": 0.0025,
+   "id": "rs80",
+   "label": "RS 80점 이상"
+  },
+  "others": [
+   {
+    "label": "RS 90점 이상",
+    "names": [
+     "삼성E&A",
+     "에스원",
+     "코스맥스"
+    ]
+   }
+  ]
  },
  "passed": [
   {
