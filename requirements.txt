@@ -1,0 +1,5 @@
+finance-datareader==0.9.202
+backtesting==0.6.6
+pandas==3.1.2
+lxml==6.2.1
+requests==2.34.2

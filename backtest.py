@@ -1,0 +1,321 @@
+"""내 조건으로 지난 10년을 시험하는 백테스트 (Backtesting.py).
+
+실행:  python backtest.py             (없는 주가만 받아 data/prices에 저장 → 시험 → index.html 다시 생성)
+       python backtest.py --download  (주가만 받기)
+
+규칙
+  사기:  전날 종가 기준 ① 52주(252거래일) 최고가 10% 이내 ② 종가 > 20일 평균 ③ 직접 계산한 RS ≥ 80
+         → 다음 거래일 시가에 매수 (그날 알 수 있는 정보만 사용)
+  팔기:  매수가 +10% 익절, −5% 손절 (장중 고가/저가로 판정, 갭이면 시가), 둘 다 아니면 매수 20거래일 뒤 시가에 매도
+  비용:  사고팔 때마다 0.25%
+  RS:    가중 수익률 = 0.4×3개월 + 0.2×6개월 + 0.2×9개월 + 0.2×12개월 (최근 3개월 2배),
+         그날 코스피 종목들 사이 백분위 → 1~99점
+"""
+from __future__ import annotations
+
+import json
+import sys
+import warnings
+
+import numpy as np
+import pandas as pd
+
+import screener as sc
+
+START = "2016-12-05"          # 성적 계산 시작 (10년)
+FETCH_START = "2015-06-01"    # RS·52주 계산에 필요한 1년 이상 앞선 기록
+TP, SL, HOLD = 0.10, 0.05, 20
+FEE = 0.0025
+BT = sc.DATA / "backtest"
+CHARTS = BT / "charts"
+BACKFILLED = sc.PRICES / "_backfilled.txt"
+
+
+# ---------------------------------------------------------------- 주가 받기
+def load_long(code: str, asof: str, done: set[str]) -> pd.DataFrame:
+    """data/prices/{code}.csv를 FETCH_START까지 늘리고 asof까지 채운다. 이미 받은 건 다시 받지 않는다."""
+    import FinanceDataReader as fdr
+
+    f = sc.PRICES / f"{code}.csv"
+    df = pd.read_csv(f, index_col=0, parse_dates=True) if f.exists() else None
+    changed = False
+    if code not in done:
+        end = (df.index[0] - pd.Timedelta(days=1)).strftime("%Y-%m-%d") if df is not None and len(df) else asof
+        old = fdr.DataReader(code, FETCH_START, end)
+        df = pd.concat([old, df]) if df is not None else old
+        done.add(code)
+        changed = True
+    if len(df) and df.index[-1].strftime("%Y-%m-%d") < asof:
+        new = fdr.DataReader(code, (df.index[-1] + pd.Timedelta(days=1)).strftime("%Y-%m-%d"), asof)
+        df = pd.concat([df, new])
+        changed = True
+    if changed:
+        df = df[~df.index.duplicated(keep="last")].sort_index()
+        df.to_csv(f)
+    return df
+
+
+def clean(df: pd.DataFrame) -> pd.DataFrame:
+    """거래정지일(시가·고가·저가 0, 거래량 0)은 거래가 없던 날이므로 뺀다."""
+    df = df[(df["Open"] > 0) & (df["High"] > 0) & (df["Low"] > 0) & (df["Close"] > 0)]
+    return df[["Open", "High", "Low", "Close", "Volume"]].astype(float)
+
+
+def download_all(asof: str, codes: list[str]) -> dict[str, pd.DataFrame]:
+    sc.PRICES.mkdir(parents=True, exist_ok=True)
+    done = set(BACKFILLED.read_text().split()) if BACKFILLED.exists() else set()
+    out = {}
+    for i, c in enumerate(codes, 1):
+        try:
+            out[c] = load_long(c, asof, done)
+        except Exception as e:
+            print(f"  {c} 실패: {e}")
+        if i % 100 == 0:
+            BACKFILLED.write_text("\n".join(sorted(done)))
+            print(f"  주가 {i}/{len(codes)}", flush=True)
+    BACKFILLED.write_text("\n".join(sorted(done)))
+    return out
+
+
+# ---------------------------------------------------------------- RS
+def compute_rs(raw: dict[str, pd.DataFrame], calendar: pd.DatetimeIndex) -> pd.DataFrame:
+    """날짜마다 그날까지의 종가만으로 RS(1~99)를 계산한다."""
+    closes = pd.DataFrame({c: clean(d)["Close"] for c, d in raw.items() if len(d)}).reindex(calendar)
+    seen = closes.notna().cumsum()                  # 그날까지 쌓인 거래일 수
+    c = closes.ffill()                              # 거래정지일은 직전 종가 유지
+    score = sum(w * c / c.shift(n) for w, n in [(0.4, 63), (0.2, 126), (0.2, 189), (0.2, 252)])
+    score = score.where(seen > 252)                 # 1년 넘는 기록이 있는 종목만
+    pct = score.rank(axis=1, pct=True)
+    n = score.notna().sum(axis=1)
+    rs = (1 + (score.rank(axis=1) - 1).div((n - 1).clip(lower=1), axis=0) * 98).round()
+    return rs.where(pct.notna())
+
+
+# ---------------------------------------------------------------- 전략
+def _patch_relative_brackets():
+    """Backtesting.py의 SL/TP는 절대 가격이다. 매수 체결가(다음 날 시가)를 주문 시점엔 모르므로,
+    체결되는 순간 체결가 기준 −5%/+10%로 바꿔 끼운다. 체결 당일 장중 도달도 그대로 판정된다."""
+    from backtesting import backtesting as bt
+
+    if getattr(bt._Broker, "_rel_patched", False):
+        return
+    orig = bt._Broker._open_trade
+
+    def _open_trade(self, price, size, sl, tp, time_index, tag):
+        if tag == "rel" and size > 0:
+            sl, tp = price * (1 - SL), price * (1 + TP)
+        return orig(self, price, size, sl, tp, time_index, tag)
+
+    bt._Broker._open_trade = _open_trade
+    bt._Broker._rel_patched = True
+
+
+def make_strategy():
+    from backtesting import Strategy
+
+    class MyRules(Strategy):
+        def init(self):
+            pass
+
+        def next(self):
+            i = len(self.data) - 1
+            for t in self.trades:
+                if i - t.entry_bar >= HOLD - 1:      # 매수일 포함 20거래일 보유 → 다음 시가 매도
+                    t.close()
+            if not self.position and self.data.Signal[-1]:
+                c = self.data.Close[-1]
+                # sl/tp는 자리표시, 체결 순간 체결가 기준으로 바뀐다 (_patch_relative_brackets)
+                self.buy(sl=c * (1 - SL), tp=c * (1 + TP), tag="rel")
+
+    return MyRules
+
+
+def signals(px: pd.DataFrame, rs: pd.Series) -> pd.DataFrame:
+    df = px.copy()
+    df["Hi52"] = df["High"].rolling(sc.WINDOW_52W, min_periods=sc.WINDOW_52W).max()
+    df["SMA20"] = df["Close"].rolling(sc.SMA_DAYS).mean()
+    df["RS"] = rs.reindex(df.index)
+    df["C1"] = df["Close"] >= df["Hi52"] * (1 - sc.HIGH_WITHIN)
+    df["C2"] = df["Close"] > df["SMA20"]
+    df["C3"] = df["RS"] >= sc.RS_MIN
+    # 마지막 날 신호는 다음 날 시가가 없어 체결될 수 없다
+    df["Signal"] = (df["C1"] & df["C2"] & df["C3"] & (df.index >= START)).astype(int)
+    return df
+
+
+def run_one(px: pd.DataFrame):
+    from backtesting import Backtest
+
+    bt = Backtest(px, make_strategy(), cash=1e10, commission=FEE,
+                  trade_on_close=False, exclusive_orders=False, finalize_trades=True)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return bt.run()
+
+
+def drawdown(eq: pd.Series) -> float:
+    return float((eq / eq.cummax() - 1).min() * 100)
+
+
+def cagr(eq: pd.Series) -> float:
+    yrs = (eq.index[-1] - eq.index[0]).days / 365.25
+    return float(((eq.iloc[-1] / eq.iloc[0]) ** (1 / yrs) - 1) * 100)
+
+
+# ---------------------------------------------------------------- 실행
+def main():
+    import FinanceDataReader as fdr
+
+    rs_today, asof, _ = sc.load_rs()
+    listing, _ = sc.load_listing()
+    universe = listing.merge(rs_today[["Code", "RSClose", "RS"]], on="Code")
+    universe["MCap"] = universe["Stocks"] * universe["RSClose"]
+    top = universe.sort_values("MCap", ascending=False).head(sc.TOP_N).reset_index(drop=True)
+    top["Rank"] = top.index + 1
+
+    # RS 순위를 매길 비교 대상: 지금 코스피 상장 종목 전체
+    codes = list(dict.fromkeys(top["Code"].tolist() + listing["Code"].tolist()))
+    print(f"주가 확인 {len(codes)}종목 ({FETCH_START}~{asof})", flush=True)
+    raw = download_all(asof, codes)
+    if "--download" in sys.argv:
+        return
+
+    kospi_f = sc.DATA / "kospi_index.csv"
+    k = pd.read_csv(kospi_f, index_col=0, parse_dates=True) if kospi_f.exists() else None
+    if k is None or k.index[-1].strftime("%Y-%m-%d") < asof:
+        k = fdr.DataReader("KS11", FETCH_START, asof)[["Open", "High", "Low", "Close"]]
+        k.to_csv(kospi_f)
+    k = k[k.index <= asof]
+    calendar = k.index
+
+    print("RS 계산", flush=True)
+    rs = compute_rs(raw, calendar)
+    check_rs(rs, rs_today, asof, top)
+
+    _patch_relative_brackets()
+    BT.mkdir(parents=True, exist_ok=True)
+    CHARTS.mkdir(parents=True, exist_ok=True)
+    period = calendar[calendar >= START]
+    curves, trades_all, per_stock, anomalies = {}, [], [], []
+    for row in top.itertuples():
+        px = clean(raw[row.Code]) if row.Code in raw else pd.DataFrame()
+        px = px[px.index <= asof]
+        if len(px) < sc.WINDOW_52W + 2:
+            continue
+        jumps = px["Close"].pct_change().abs()
+        if (jumps > 0.31).any():   # 코스피 가격제한폭 30%를 넘는 하루 변동 = 데이터 이상 의심
+            anomalies.append(f"{row.Name}({row.Code}) {jumps.idxmax():%Y-%m-%d} {jumps.max():.0%}")
+        df = signals(px, rs[row.Code] if row.Code in rs else pd.Series(dtype=float))
+        st = run_one(df)
+        eq = st["_equity_curve"]["Equity"]
+        eq = eq / 1e10
+        curves[row.Code] = eq.reindex(period).ffill().fillna(1.0)
+        tr = st["_trades"]
+        recs = []
+        for t in tr.itertuples():
+            reason = "익절" if t.ExitPrice >= t.EntryPrice * (1 + TP) - 1e-6 else (
+                "손절" if t.ExitPrice <= t.EntryPrice * (1 - SL) + 1e-6 else "20일")
+            if t.ExitTime.strftime("%Y-%m-%d") == asof and reason == "20일" and t.ExitBar - t.EntryBar < HOLD:
+                reason = "보유중"
+            recs.append({"code": row.Code, "name": row.Name, "entry": t.EntryTime.strftime("%Y-%m-%d"),
+                         "exit": t.ExitTime.strftime("%Y-%m-%d"), "ep": float(t.EntryPrice),
+                         "xp": float(t.ExitPrice), "ret": float(t.ReturnPct * 100),
+                         "bars": int(t.ExitBar - t.EntryBar), "why": reason})
+        trades_all += recs
+        if recs:
+            tot = float((np.prod([1 + r["ret"] / 100 for r in recs]) - 1) * 100)
+            per_stock.append({"code": row.Code, "name": row.Name, "rank": int(row.Rank),
+                              "n": len(recs), "tot": tot})
+            write_chart(row.Code, row.Name, df[df.index >= START], recs)
+
+    port = pd.DataFrame(curves).mean(axis=1)        # 200개 칸에 똑같이 나눠 담은 계좌
+    port = port / port.iloc[0]
+    kc = k["Close"].reindex(period)
+    kc = kc / kc.iloc[0]
+    rets = np.array([t["ret"] for t in trades_all])
+    closed = [t for t in trades_all if t["why"] != "보유중"]
+    why = pd.Series([t["why"] for t in closed]).value_counts().to_dict()
+    exposure = float(np.mean([t["bars"] for t in trades_all]) * len(trades_all) / (len(period) * len(curves)) * 100)
+    summary = {
+        "asof": asof, "start": period[0].strftime("%Y-%m-%d"), "stocks": len(curves),
+        "strategy": {"total": float((port.iloc[-1] - 1) * 100), "cagr": cagr(port), "mdd": drawdown(port)},
+        "kospi": {"total": float((kc.iloc[-1] - 1) * 100), "cagr": cagr(kc), "mdd": drawdown(kc)},
+        "trades": len(trades_all), "win": float((rets > 0).mean() * 100), "avg": float(rets.mean()),
+        "median": float(np.median(rets)), "best": float(rets.max()), "worst": float(rets.min()),
+        "why": why, "exposure": exposure,
+        "avg_win": float(rets[rets > 0].mean()), "avg_loss": float(rets[rets <= 0].mean()),
+        "by_year": by_year(port, kc),
+        "curve": [[d.strftime("%Y-%m-%d"), round((p - 1) * 100, 2), round((q - 1) * 100, 2)]
+                  for d, p, q in zip(port.index, port, kc)],
+        "per_stock": sorted(per_stock, key=lambda s: s["rank"]),
+        "anomalies": anomalies,
+        "diag": diagnose(top, raw, rs, trades_all, curves),
+    }
+    (BT / "summary.json").write_text(json.dumps(summary, ensure_ascii=False), encoding="utf-8")
+    pd.DataFrame(trades_all).to_csv(BT / "trades.csv", index=False, encoding="utf-8-sig")
+    print(json.dumps({k_: v for k_, v in summary.items() if k_ not in ("curve", "per_stock", "by_year")},
+                     ensure_ascii=False, indent=1))
+    sc.OFFLINE = True
+    sc.main()
+
+
+def diagnose(top, raw, rs, trades_all, curves) -> dict:
+    """결과가 왜 이렇게 나왔는지: 사는 신호 자체의 힘과 파는 규칙의 영향을 따로 잰다."""
+    sig_r, all_r, hold_r = [], [], []
+    for c in curves:
+        px = clean(raw[c])
+        df = signals(px, rs[c])
+        fwd = (df["Open"].shift(-(HOLD + 1)) / df["Open"].shift(-1) - 1) * 100  # 다음 날 시가 → 20거래일 뒤 시가
+        m = df.index >= START
+        all_r.append(fwd[m].dropna())
+        sig_r.append(fwd[m & (df["Signal"] == 1)].dropna())
+    for t in trades_all:
+        px = clean(raw[t["code"]])
+        i = px.index.get_loc(pd.Timestamp(t["entry"]))
+        if i + HOLD < len(px):
+            hold_r.append(((px["Open"].iloc[i + HOLD] * (1 - FEE)) / (px["Open"].iloc[i] * (1 + FEE)) - 1) * 100)
+    vol = float(np.median([clean(raw[c])["Close"].pct_change().tail(2500).std() for c in curves]) * 100)
+    S, A = pd.concat(sig_r), pd.concat(all_r)
+    return {"sig_fwd": float(S.mean()), "all_fwd": float(A.mean()), "sig_n": int(len(S)),
+            "hold20": float(np.mean(hold_r)), "hold20_win": float(np.mean(np.array(hold_r) > 0) * 100),
+            "vol": vol}
+
+
+def by_year(port: pd.Series, kc: pd.Series) -> list:
+    out = []
+    for y in sorted(set(port.index.year)):
+        p, q = port[port.index.year == y], kc[kc.index.year == y]
+        prev_p = port[port.index.year < y]
+        prev_q = kc[kc.index.year < y]
+        p0 = prev_p.iloc[-1] if len(prev_p) else p.iloc[0]
+        q0 = prev_q.iloc[-1] if len(prev_q) else q.iloc[0]
+        out.append([int(y), float((p.iloc[-1] / p0 - 1) * 100), float((q.iloc[-1] / q0 - 1) * 100)])
+    return out
+
+
+def check_rs(rs: pd.DataFrame, rs_today: pd.DataFrame, asof: str, top: pd.DataFrame):
+    """직접 계산한 RS가 달리나음 표와 얼마나 비슷한지 확인한다."""
+    mine = rs.loc[asof].dropna()
+    theirs = rs_today.set_index("Code")["RS"]
+    both = pd.concat([mine.rename("mine"), theirs.rename("theirs")], axis=1).dropna()
+    corr = both.corr(method="spearman").iloc[0, 1]
+    t200 = both.reindex(top["Code"]).dropna()
+    agree = ((t200.mine >= 80) == (t200.theirs >= 80)).mean()
+    msg = (f"RS 검증 {asof}: 달리나음 표와 순위상관 {corr:.3f} ({len(both)}종목), "
+           f"상위 200에서 80점 이상 여부 일치 {agree:.0%}, 평균 차이 {(both.mine - both.theirs).abs().mean():.1f}점")
+    print(msg)
+    BT.mkdir(parents=True, exist_ok=True)
+    (BT / "rs_check.json").write_text(json.dumps({"corr": float(corr), "agree80": float(agree),
+                                                  "mad": float((both.mine - both.theirs).abs().mean()),
+                                                  "n": int(len(both))}), encoding="utf-8")
+
+
+def write_chart(code: str, name: str, df: pd.DataFrame, recs: list):
+    candles = [[d.strftime("%Y-%m-%d"), r.Open, r.High, r.Low, r.Close] for d, r in df.iterrows()]
+    payload = {"code": code, "name": name, "c": candles, "t": recs}
+    js = f"window.__BT=window.__BT||{{}};window.__BT['{code}']={json.dumps(payload, ensure_ascii=False)};"
+    (CHARTS / f"{code}.js").write_text(js, encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()

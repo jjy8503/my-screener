@@ -1,0 +1,19 @@
+# 비밀값
+.env
+.env.*
+*.pem
+*.key
+.vercel/
+
+# 원본 주가·목록 캐시 (내 컴퓨터에서 다시 받음, 136MB+)
+data/prices/
+data/kospi_listing.csv
+data/kospi_index.csv
+data/*.log
+
+# 달리나음 RS 원본 표 전체는 공개 저장소에 다시 올리지 않음 (화면에는 출처 링크와 함께 쓴 점수만 표시)
+data/rs/
+
+__pycache__/
+*.pyc
+.claude/

@@ -1,0 +1,7 @@
+*.py
+requirements.txt
+README.md
+data/prices/
+data/rs/
+data/*.csv
+data/*.log
