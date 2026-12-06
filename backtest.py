@@ -215,32 +215,38 @@ def main():
         for t in tr.itertuples():
             reason = "익절" if t.ExitPrice >= t.EntryPrice * (1 + TP) - 1e-6 else (
                 "손절" if t.ExitPrice <= t.EntryPrice * (1 - SL) + 1e-6 else "20일")
+            rec = {"code": row.Code, "name": row.Name, "entry": t.EntryTime.strftime("%Y-%m-%d"),
+                   "exit": t.ExitTime.strftime("%Y-%m-%d"), "ep": float(t.EntryPrice),
+                   "xp": float(t.ExitPrice), "ret": float(t.ReturnPct * 100),
+                   "bars": int(t.ExitBar - t.EntryBar), "why": reason}
             if t.ExitTime.strftime("%Y-%m-%d") == asof and reason == "20일" and t.ExitBar - t.EntryBar < HOLD:
-                reason = "보유중"
-            recs.append({"code": row.Code, "name": row.Name, "entry": t.EntryTime.strftime("%Y-%m-%d"),
-                         "exit": t.ExitTime.strftime("%Y-%m-%d"), "ep": float(t.EntryPrice),
-                         "xp": float(t.ExitPrice), "ret": float(t.ReturnPct * 100),
-                         "bars": int(t.ExitBar - t.EntryBar), "why": reason})
+                # 마지막 날까지 팔 조건이 안 온 거래: finalize_trades가 계산용으로 닫은 것일 뿐 실제 매도가 아니다.
+                # 기준일 종가로 평가만 하고(팔았다면 비용 포함), 거래 통계에서는 뺀다.
+                last = float(df["Close"].iloc[-1])
+                rec.update(why="보유중", exit=None, xp=last,
+                           ret=float((last * (1 - FEE) / (t.EntryPrice * (1 + FEE)) - 1) * 100))
+            recs.append(rec)
         trades_all += recs
+        done_recs = [r for r in recs if r["why"] != "보유중"]
         if recs:
-            tot = float((np.prod([1 + r["ret"] / 100 for r in recs]) - 1) * 100)
+            tot = float((np.prod([1 + r["ret"] / 100 for r in done_recs]) - 1) * 100)
             per_stock.append({"code": row.Code, "name": row.Name, "rank": int(row.Rank),
-                              "n": len(recs), "tot": tot})
+                              "n": len(done_recs), "open": len(recs) - len(done_recs), "tot": tot})
             write_chart(row.Code, row.Name, df[df.index >= START], recs)
 
     port = pd.DataFrame(curves).mean(axis=1)        # 200개 칸에 똑같이 나눠 담은 계좌
     port = port / port.iloc[0]
     kc = k["Close"].reindex(period)
     kc = kc / kc.iloc[0]
-    rets = np.array([t["ret"] for t in trades_all])
     closed = [t for t in trades_all if t["why"] != "보유중"]
+    rets = np.array([t["ret"] for t in closed])     # 거래 통계는 실제로 판 거래만
     why = pd.Series([t["why"] for t in closed]).value_counts().to_dict()
     exposure = float(np.mean([t["bars"] for t in trades_all]) * len(trades_all) / (len(period) * len(curves)) * 100)
     summary = {
         "asof": asof, "start": period[0].strftime("%Y-%m-%d"), "stocks": len(curves),
         "strategy": {"total": float((port.iloc[-1] - 1) * 100), "cagr": cagr(port), "mdd": drawdown(port)},
         "kospi": {"total": float((kc.iloc[-1] - 1) * 100), "cagr": cagr(kc), "mdd": drawdown(kc)},
-        "trades": len(trades_all), "win": float((rets > 0).mean() * 100), "avg": float(rets.mean()),
+        "trades": len(closed), "open": len(trades_all) - len(closed), "win": float((rets > 0).mean() * 100), "avg": float(rets.mean()),
         "median": float(np.median(rets)), "best": float(rets.max()), "worst": float(rets.min()),
         "why": why, "exposure": exposure,
         "avg_win": float(rets[rets > 0].mean()), "avg_loss": float(rets[rets <= 0].mean()),
@@ -269,7 +275,7 @@ def diagnose(top, raw, rs, trades_all, curves) -> dict:
         m = df.index >= START
         all_r.append(fwd[m].dropna())
         sig_r.append(fwd[m & (df["Signal"] == 1)].dropna())
-    for t in trades_all:
+    for t in (t for t in trades_all if t["why"] != "보유중"):
         px = clean(raw[t["code"]])
         i = px.index.get_loc(pd.Timestamp(t["entry"]))
         if i + HOLD < len(px):

@@ -347,6 +347,7 @@ details.panel summary {{ cursor:pointer; font-weight:600; }}
 .trades th, .trades td {{ padding:5px 6px; border-bottom:1px solid var(--line); text-align:right; }}
 .trades th {{ color:var(--mute); font-weight:500; }}
 #tlist {{ max-height:320px; overflow:auto; }}
+.trades td.open {{ color:var(--mute); }}
 .why {{ margin:0; padding-left:18px; }} .why li {{ margin:6px 0; }}
 footer {{ margin-top:40px; color:var(--mute); font-size:13px; }}
 </style></head>
@@ -413,7 +414,7 @@ def render_backtest() -> str:
         f'<tr><th>{y}</th><td class="{"win" if p > q else "lose"}">{pct(p)}</td><td>{pct(q)}</td></tr>'
         for y, p, q in s["by_year"])
     opts = "".join(
-        f'<option value="{p["code"]}">{p["rank"]}위 {e(p["name"])} · {p["n"]}회 · 누적 {p["tot"]:+.1f}%</option>'
+        f'<option value="{p["code"]}">{p["rank"]}위 {e(p["name"])} · {p["n"]}회{" + 보유 중" if p.get("open") else ""} · 누적 {p["tot"]:+.1f}%</option>'
         for p in s["per_stock"])
     rs_line = ""
     if chk:
@@ -442,7 +443,7 @@ def render_backtest() -> str:
   <div class="panel">
     <h3>거래 기록</h3>
     <ul class="stats">
-      <li><span>거래 수</span><b>{s["trades"]:,}회</b></li>
+      <li><span>거래 수 (판 거래만)</span><b>{s["trades"]:,}회{f" + 보유 중 {s['open']}건" if s.get("open") else ""}</b></li>
       <li><span>이긴 거래 비율</span><b>{pct(s["win"], False)}</b></li>
       <li><span>거래당 평균 (비용 뺀 뒤)</span><b>{pct(s["avg"])}</b></li>
       <li><span>이긴 거래 평균 / 진 거래 평균</span><b>{pct(s["avg_win"])} / {pct(s["avg_loss"])}</b></li>
@@ -506,10 +507,15 @@ def render_backtest() -> str:
     mk.sort((a, b) => a.time < b.time ? -1 : a.time > b.time ? 1 : 0);
     cs.setMarkers(mk);
     pc.timeScale().fitContent();
+    const last = d.c[d.c.length-1][0];
     document.getElementById('pxsrc').textContent = d.name + ' ' + code + ' 일봉 ' + d.c[0][0] + '~' + d.c[d.c.length-1][0] + ' · FinanceDataReader · 사고판 자리: Backtesting.py 시험 결과';
     document.getElementById('tlist').innerHTML = '<table class="trades"><thead><tr><th>산 날</th><th>산 값</th><th>판 날</th><th>판 값</th><th>이유</th><th>수익률(비용 뺀 뒤)</th></tr></thead><tbody>' +
-      d.t.slice().reverse().map(t => '<tr><td>' + t.entry + '</td><td>' + won(t.ep) + '</td><td>' + t.exit + '</td><td>' + won(t.xp) +
-        '</td><td>' + t.why + '</td><td class="' + (t.ret > 0 ? 'win' : 'lose') + '">' + (t.ret >= 0 ? '+' : '') + t.ret.toFixed(2) + '%</td></tr>').join('') + '</tbody></table>';
+      d.t.slice().reverse().map(t => {{
+        const r = (t.ret >= 0 ? '+' : '') + t.ret.toFixed(2) + '%';
+        if (t.why === '보유중') return '<tr><td>' + t.entry + '</td><td>' + won(t.ep) + '</td><td>—</td><td>—</td><td>보유 중</td><td class="open">' +
+          r + '<br><span class="src">' + last + ' 종가 ' + won(t.xp) + '에 판다면</span></td></tr>';
+        return '<tr><td>' + t.entry + '</td><td>' + won(t.ep) + '</td><td>' + t.exit + '</td><td>' + won(t.xp) +
+          '</td><td>' + t.why + '</td><td class="' + (t.ret > 0 ? 'win' : 'lose') + '">' + r + '</td></tr>'; }}).join('') + '</tbody></table>';
   }}
   function load(code) {{
     if (window.__BT && window.__BT[code]) return show(code);
