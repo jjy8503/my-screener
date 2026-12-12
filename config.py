@@ -103,7 +103,8 @@ THEMES = {
 GROUPS = {**{k: ("섹터", v) for k, v in SECTORS.items()}, **{k: ("테마", v) for k, v in THEMES.items()}}
 
 MONITOR = {
-    "leading_themes": 4,     # 주도 그룹(섹터·테마 합쳐서) 몇 개를 고를지
+    "leading_themes": 4,     # 주도 테마 몇 개를 고를지 (THEMES 중에서)
+    "leading_sectors": 3,    # 주도 섹터 몇 개를 고를지 (SECTORS 중에서) — 테마가 강할 때도 섹터가 빠지지 않게 따로 뽑는다
     "leaders_per_theme": 3,  # 테마마다 대장주 몇 개 (최근 거래대금 순)
     "value_days": 20,        # 대장주를 고를 때 거래대금 평균 기간
     "high_days": 60,         # 고점 = 최근 60거래일 최고가 (오늘 장중 고가 포함)

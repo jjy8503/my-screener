@@ -154,7 +154,9 @@ def make_plan() -> dict:
     df["score"] = (df["r20"].rank(pct=True) + df["r60"].rank(pct=True) + df["surge"].rank(pct=True)) / 3 * 100
     df = df.sort_values("score", ascending=False).reset_index(drop=True)
     lead = []
-    for t in df.head(M["leading_themes"]).to_dict("records"):
+    picks = pd.concat([df[df["kind"] == "테마"].head(M["leading_themes"]),
+                       df[df["kind"] == "섹터"].head(M.get("leading_sectors", 0))])
+    for t in picks.to_dict("records"):
         members = sorted((stock[c] for c in t["members"]), key=lambda r: -r["value"])
         t["leaders"] = [m["code"] for m in members[: M["leaders_per_theme"]]]
         lead.append(t)
@@ -170,7 +172,11 @@ def make_plan() -> dict:
 
 def plan_text(plan: dict) -> str:
     out = [f"📊 오늘의 주도 섹터·테마 ({plan['date']}, {plan['data_until']} 종가까지 · FinanceDataReader)"]
+    kind_now = None
     for i, t in enumerate(plan["leading"], 1):
+        if t["kind"] != kind_now:
+            kind_now = t["kind"]
+            out.append(f"\n━━ 주도 {kind_now} ━━")
         out.append(f"\n{i}. [{t['kind']}] {t['theme']}  20일 {t['r20']:+.1f}% · 60일 {t['r60']:+.1f}% · 거래대금 {t['surge']:.1f}배")
         for c in t["leaders"]:
             s = plan["stocks"][c]
