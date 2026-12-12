@@ -1,7 +1,7 @@
 """주도 테마 대장주 급락 알림 (텔레그램).
 
 하루 흐름
-  1) 장 시작 전: config.THEMES의 테마마다 강도를 매겨 주도 테마를 고르고(최근 20일·60일 수익률, 거래대금 증가),
+  1) 장 시작 전: config.GROUPS(섹터·테마)마다 강도를 매겨 주도 테마를 고르고(최근 20일·60일 수익률, 거래대금 증가),
      주도 테마마다 최근 거래대금 상위 종목을 대장주로 정한다 → 텔레그램으로 오늘 감시 목록을 보낸다.
   2) 장중: 한국투자증권 Open API로 대장주 현재가를 주기적으로 확인해,
      최근 60거래일 고점(오늘 장중 고가 포함) 대비 −10%, −15%, −20%에 처음 닿을 때마다 한 번씩 알린다.
@@ -75,7 +75,7 @@ def resolve_names() -> tuple[dict, list]:
     KRX 사이트가 점검 중이어도 저장된 결과로 돌아간다."""
     REF.mkdir(parents=True, exist_ok=True)
     cache = json.loads(NAMES_CACHE.read_text(encoding="utf-8")) if NAMES_CACHE.exists() else {}
-    wanted = {n for ns in config.THEMES.values() for n in ns}
+    wanted = {n for _, ns in config.GROUPS.values() for n in ns}
     todo = wanted - set(cache)
     if todo and sc.LISTING_CSV.exists():
         kospi = pd.read_csv(sc.LISTING_CSV, dtype={"Code": str})
@@ -115,7 +115,7 @@ def make_plan() -> dict:
     hd, vd = M["high_days"], M["value_days"]
 
     stock, themes = {}, []
-    for theme, names in config.THEMES.items():
+    for theme, (kind, names) in config.GROUPS.items():
         rows = []
         for n in names:
             c = codes.get(n)
@@ -142,7 +142,7 @@ def make_plan() -> dict:
         if len(rows) < 2:
             continue
         themes.append({
-            "theme": theme, "n": len(rows),
+            "theme": theme, "kind": kind, "n": len(rows),
             "r20": float(np.mean([r["r20"] for r in rows])),
             "r60": float(np.mean([r["r60"] for r in rows])),
             "surge": float(sum(r["value"] for r in rows) / max(1.0, sum(r["value120"] for r in rows))),
@@ -169,9 +169,9 @@ def make_plan() -> dict:
 
 
 def plan_text(plan: dict) -> str:
-    out = [f"📊 오늘의 주도 테마 ({plan['date']}, {plan['data_until']} 종가까지 · FinanceDataReader)"]
+    out = [f"📊 오늘의 주도 섹터·테마 ({plan['date']}, {plan['data_until']} 종가까지 · FinanceDataReader)"]
     for i, t in enumerate(plan["leading"], 1):
-        out.append(f"\n{i}. {t['theme']}  20일 {t['r20']:+.1f}% · 60일 {t['r60']:+.1f}% · 거래대금 {t['surge']:.1f}배")
+        out.append(f"\n{i}. [{t['kind']}] {t['theme']}  20일 {t['r20']:+.1f}% · 60일 {t['r60']:+.1f}% · 거래대금 {t['surge']:.1f}배")
         for c in t["leaders"]:
             s = plan["stocks"][c]
             dd = (s["close"] / s["high"] - 1) * 100
